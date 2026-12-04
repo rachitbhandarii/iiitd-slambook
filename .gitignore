@@ -2,3 +2,6 @@
 dist/
 .env.local
 .env.*.local
+.tools/
+.vercel
+.env*

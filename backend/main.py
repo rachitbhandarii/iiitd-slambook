@@ -10,6 +10,9 @@ import secrets
 import smtplib
 import sqlite3
 import ssl
+import urllib.error
+import urllib.parse
+import urllib.request
 from contextlib import asynccontextmanager, contextmanager
 from collections import defaultdict, deque
 from time import monotonic
@@ -22,6 +25,7 @@ from uuid import uuid4
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from starlette.datastructures import Headers
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import http_exception_handler
@@ -46,6 +50,10 @@ logger = logging.getLogger('slambook')
 SEND_LOCK = Lock()
 RATE_LOCK = Lock()
 REQUESTS = defaultdict(deque)
+APP_ENV = 'production' if os.environ.get('WEBSITE_SITE_NAME') else os.environ.get('APP_ENV', 'development').strip().lower()
+STORAGE_BACKEND = os.environ.get('STORAGE_BACKEND', 'sqlite').strip().lower()
+BLOB_STORE = None
+RATE_LIMIT_PER_HOUR = int(os.environ.get('RATE_LIMIT_PER_HOUR', '100' if APP_ENV == 'production' else '20'))
 
 REQUIRED_FIELDS = (
     'full_name', 'nickname', 'birthday', 'instagram', 'song', 'movie', 'snack',
@@ -274,13 +282,44 @@ def send_with_photo_fallback(to, subject, full_html, fallback_html):
         send_one(to, subject, fallback_html, [])
         return True
 
-def process_delivery(response_id):
-    # Serialise retries in this process so they cannot concurrently send the same email.
-    with SEND_LOCK:
+@contextmanager
+def locked_response(response_id):
+    if STORAGE_BACKEND in ('azure_blob', 'google_drive'):
+        with BLOB_STORE.locked_response(response_id) as result:
+            yield result
+        return
+    with connect() as db:
+        row = db.execute('SELECT * FROM responses WHERE id = ?', (response_id,)).fetchone()
+        if row is None:
+            raise RuntimeError('Response not found')
+        record = dict(row)
+        def mark(recipient, omitted):
+            if recipient not in ('owner', 'guest'):
+                raise ValueError('Invalid recipient')
+            db.execute(f'UPDATE responses SET {recipient}_sent = 1, {recipient}_photo_omitted = ? WHERE id = ?', (int(omitted), response_id))
+            db.commit()
+            record[recipient + '_sent'] = 1
+            record[recipient + '_photo_omitted'] = int(omitted)
+        yield record, mark
+
+def persist_response(response_id, values, college, college_type, shared, shared_type, signature, html):
+    record = {'id': response_id, 'created_at': datetime.now(timezone.utc).isoformat(), 'answers_json': values.model_dump_json(),
+              'college_picture': college, 'college_type': college_type, 'shared_picture': shared, 'shared_type': shared_type,
+              'shirt_signature': signature, 'response_html': html, 'owner_sent': 0, 'guest_sent': 0,
+              'owner_photo_omitted': 0, 'guest_photo_omitted': 0}
+    if STORAGE_BACKEND in ('azure_blob', 'google_drive'):
+        existing = BLOB_STORE.create_or_get(response_id, record)
+    else:
         with connect() as db:
-            row = db.execute('SELECT * FROM responses WHERE id = ?', (response_id,)).fetchone()
-            if row is None:
-                raise RuntimeError('Response not found')
+            db.execute('INSERT OR IGNORE INTO responses (id, created_at, answers_json, college_picture, college_type, shared_picture, shared_type, shirt_signature, response_html) VALUES (?,?,?,?,?,?,?,?,?)', (response_id, record['created_at'], record['answers_json'], college, college_type, shared, shared_type, signature, html))
+            db.commit()
+            existing = db.execute('SELECT * FROM responses WHERE id = ?', (response_id,)).fetchone()
+    if (json.loads(existing['answers_json']) != values.model_dump(mode='json') or existing['college_picture'] != college or existing['shared_picture'] != shared or existing['shirt_signature'] != signature):
+        raise HTTPException(409, 'This submission ID was already used with different answers.')
+
+def process_delivery(response_id):
+    with SEND_LOCK:
+        with locked_response(response_id) as (row, mark):
             values = json.loads(row['answers_json'])
             _, _, owner = get_smtp_config()
             fallback_html = render_response_email(values, None, None, None, None, row['shirt_signature'], include_photos=False)
@@ -292,24 +331,43 @@ def process_delivery(response_id):
                 full_html = None
             else:
                 full_html = render_response_email(values, college_email, 'image/jpeg', shared_email, 'image/jpeg', row['shirt_signature'])
-            if not row['owner_sent']:
-                omitted = send_with_photo_fallback(owner, f"{' '.join(values['full_name'].split())[:120]} | New slam book response", full_html, fallback_html)
-                db.execute('UPDATE responses SET owner_sent = 1, owner_photo_omitted = ? WHERE id = ?', (int(omitted), response_id))
-                db.commit()
-            if not row['guest_sent']:
-                omitted = send_with_photo_fallback(values['email'], "Your response to chandigarhdalaunda's slam book", full_html, fallback_html)
-                db.execute('UPDATE responses SET guest_sent = 1, guest_photo_omitted = ? WHERE id = ?', (int(omitted), response_id))
-                db.commit()
-            status = db.execute('SELECT owner_photo_omitted, guest_photo_omitted FROM responses WHERE id = ?', (response_id,)).fetchone()
-            return {'owner_photos_included': not bool(status['owner_photo_omitted']), 'respondent_photos_included': not bool(status['guest_photo_omitted'])}
+            # Each explicit submission attempt sends both messages again, including
+            # retries. The response itself remains stored under its original ID.
+            omitted = send_with_photo_fallback(owner, f"{' '.join(values['full_name'].split())[:120]} | New slam book response", full_html, fallback_html)
+            mark('owner', omitted)
+            omitted = send_with_photo_fallback(values['email'], "Your response to chandigarhdalaunda's slam book", full_html, fallback_html)
+            mark('guest', omitted)
+            return {'owner_photos_included': not bool(row['owner_photo_omitted']), 'respondent_photos_included': not bool(row['guest_photo_omitted'])}
 
 @asynccontextmanager
 async def lifespan(app):
-    init_db()
+    if APP_ENV == 'production':
+        get_smtp_config()
+        if not ORIGINS or '*' in ORIGINS or any(not origin.startswith('https://') for origin in ORIGINS):
+            raise RuntimeError('Production requires explicit HTTPS frontend origins.')
+        if STORAGE_BACKEND != 'azure_blob' and not (STORAGE_BACKEND == 'sqlite' and os.environ.get('ALLOW_VM_SQLITE') == 'true' and not os.environ.get('WEBSITE_SITE_NAME')):
+            raise RuntimeError('Production requires private Azure Blob Storage, or explicitly enabled SQLite on a single VM.')
+    if STORAGE_BACKEND == 'azure_blob':
+        global BLOB_STORE
+        from blob_store import AzureBlobStore
+        connection = os.environ.get('AZURE_STORAGE_CONNECTION_STRING', '').strip()
+        account_url = os.environ.get('AZURE_STORAGE_ACCOUNT_URL', '').strip()
+        container = os.environ.get('AZURE_BLOB_CONTAINER', '').strip()
+        if not container or not (connection or account_url):
+            raise RuntimeError('Azure Blob storage configuration is missing.')
+        BLOB_STORE = AzureBlobStore(container, account_url=account_url, connection_string=connection)
+        BLOB_STORE.verify()
+    elif STORAGE_BACKEND == 'google_drive':
+        from drive_store import DriveStore
+        BLOB_STORE = DriveStore(os.environ.get('GOOGLE_DRIVE_TOKEN_FILE', str(BASE_DIR / 'google-drive-token.json')))
+    elif STORAGE_BACKEND == 'sqlite':
+        init_db()
+    else:
+        raise RuntimeError('Unknown storage backend.')
     yield
 
 app = FastAPI(title='Slam book backend', lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_methods=['POST'], allow_headers=['Content-Type', 'Idempotency-Key'])
+app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_methods=['POST', 'PUT'], allow_headers=['Content-Type', 'Idempotency-Key', 'X-Upload-Ticket', 'X-Upload-Offset'])
 
 @app.exception_handler(RequestValidationError)
 async def request_validation_error(request, exc):
@@ -325,6 +383,10 @@ async def application_http_error(request, exc):
     return await http_exception_handler(request, exc)
 
 
+@app.get('/healthz', include_in_schema=False)
+async def health_check():
+    return {'status': 'ok'}
+
 @app.post('/api/responses', status_code=201)
 async def create_response(request: Request, answers: str = Form(...), college_picture: UploadFile = File(...), shared_picture: UploadFile = File(...), shirt_signature: UploadFile = File(...), response_html: UploadFile = File(...), idempotency_key: str = Form(...)):
     # Basic per-process limit; use a trusted reverse proxy/WAF for production abuse protection.
@@ -334,7 +396,7 @@ async def create_response(request: Request, answers: str = Form(...), college_pi
         recent = REQUESTS[client]
         while recent and recent[0] < now - 3600:
             recent.popleft()
-        if len(recent) >= 20:
+        if RATE_LIMIT_PER_HOUR > 0 and len(recent) >= RATE_LIMIT_PER_HOUR:
             raise HTTPException(429, 'Too many requests. Please try again later.')
         recent.append(now)
     # The frontend supplies a random ID as a multipart field for safe retries.
@@ -361,13 +423,13 @@ async def create_response(request: Request, answers: str = Form(...), college_pi
         get_smtp_config()
     except RuntimeError:
         raise HTTPException(503, 'Email delivery is not configured.')
-    with connect() as db:
-        existing = db.execute('SELECT answers_json, college_picture, shared_picture, shirt_signature FROM responses WHERE id = ?', (idempotency_key,)).fetchone()
-        if existing and (json.loads(existing['answers_json']) != values.model_dump(mode='json') or existing['college_picture'] != college or existing['shared_picture'] != shared or existing['shirt_signature'] != signature):
-            raise HTTPException(409, 'This submission ID was already used with different answers.')
-        if not existing:
-            db.execute('INSERT INTO responses (id, created_at, answers_json, college_picture, college_type, shared_picture, shared_type, shirt_signature, response_html) VALUES (?,?,?,?,?,?,?,?,?)', (idempotency_key, datetime.now(timezone.utc).isoformat(), values.model_dump_json(), college, college_type, shared, shared_type, signature, html))
-            db.commit()
+    try:
+        await asyncio.to_thread(persist_response, idempotency_key, values, college, college_type, shared, shared_type, signature, html)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning('Response storage failed: %s', type(exc).__name__)
+        raise HTTPException(503, 'The response could not be stored. Please retry.')
     try:
         delivery = await asyncio.to_thread(process_delivery, idempotency_key)
     except Exception as exc:
@@ -375,3 +437,76 @@ async def create_response(request: Request, answers: str = Form(...), college_pi
         logger.warning('Email delivery incomplete: %s (SMTP status %s)', type(exc).__name__, getattr(exc, 'smtp_code', 'n/a'))
         raise HTTPException(503, 'The response is stored but email delivery is incomplete. Retry the same submission.')
     return {'id': idempotency_key, 'message': 'Response stored and both emails accepted for delivery.', 'delivery': delivery}
+
+
+# Chunked uploads are currently available only on the local single-process
+# Drive backend. Production remains gated until shared retry locking is added.
+class UploadStart(BaseModel):
+    idempotency_key: str
+    full_name: str = Field(min_length=1, max_length=200)
+    kind: str
+    size: int = Field(gt=0)
+
+class UploadFinish(BaseModel):
+    idempotency_key: str
+    answers: dict
+
+UPLOAD_SECRET = os.environ.get('UPLOAD_SIGNING_SECRET', '') or secrets.token_urlsafe(32)
+
+@app.post('/api/uploads/start')
+async def start_upload(data: UploadStart):
+    from chunk_uploads import make_ticket
+    if STORAGE_BACKEND != 'google_drive' or BLOB_STORE is None:
+        raise HTTPException(503, 'Chunked Drive uploads are not configured.')
+    if not re.fullmatch(r'[a-fA-F0-9-]{36}', data.idempotency_key) or data.kind not in ('college_picture','shared_picture','shirt_signature','response_html'):
+        raise HTTPException(422, 'Invalid upload request.')
+    def start():
+        with BLOB_STORE.lock:
+            folder = BLOB_STORE._folder(data.idempotency_key) or BLOB_STORE._create_folder(data.idempotency_key, data.full_name)
+            files = BLOB_STORE._files(folder)
+            filename = '.upload-' + data.kind
+            file_id = files.get(filename)
+            metadata = {'name': filename}
+            if not file_id: metadata['parents'] = [folder]
+            url = 'https://www.googleapis.com/upload/drive/v3/files' + ('/' + file_id if file_id else '')
+            response = (BLOB_STORE.session.patch if file_id else BLOB_STORE.session.post)(url, params={'uploadType':'resumable'}, json=metadata, headers={'X-Upload-Content-Type':'application/octet-stream','X-Upload-Content-Length':str(data.size)}, timeout=30)
+            response.raise_for_status()
+            return make_ticket(UPLOAD_SECRET, data.idempotency_key, data.kind, response.headers['Location'], data.size)
+    try: return {'ticket': await asyncio.to_thread(start)}
+    except Exception as exc:
+        logger.warning('Upload session creation failed: %s', type(exc).__name__)
+        raise HTTPException(503, 'Could not start the upload. Please retry.')
+
+@app.put('/api/uploads/chunk')
+async def upload_chunk(request: Request):
+    from chunk_uploads import CHUNK_SIZE, read_ticket, send_chunk
+    if STORAGE_BACKEND != 'google_drive' or BLOB_STORE is None: raise HTTPException(503, 'Chunked Drive uploads are not configured.')
+    try:
+        ticket = read_ticket(UPLOAD_SECRET, request.headers.get('x-upload-ticket', ''))
+        offset = int(request.headers.get('x-upload-offset', '-1'))
+        data = bytearray()
+        async for part in request.stream():
+            data.extend(part)
+            if len(data) > CHUNK_SIZE: raise HTTPException(413, 'Upload chunk is too large.')
+        return await asyncio.to_thread(send_chunk, BLOB_STORE.session, ticket, offset, bytes(data))
+    except HTTPException: raise
+    except (ValueError, TypeError): raise HTTPException(422, 'The upload ticket or chunk is invalid.')
+    except Exception as exc:
+        logger.warning('Chunk upload failed: %s', type(exc).__name__)
+        raise HTTPException(503, 'The upload could not be completed. Please retry.')
+
+@app.post('/api/uploads/finish', status_code=201)
+async def finish_upload(data: UploadFinish, request: Request):
+    if STORAGE_BACKEND != 'google_drive' or BLOB_STORE is None: raise HTTPException(503, 'Chunked Drive uploads are not configured.')
+    if not re.fullmatch(r'[a-fA-F0-9-]{36}', data.idempotency_key): raise HTTPException(422, 'Invalid submission ID.')
+    def read_uploads():
+        folder = BLOB_STORE._folder(data.idempotency_key)
+        if not folder: raise ValueError('Folder missing')
+        files = BLOB_STORE._files(folder)
+        return {kind:BLOB_STORE._read(files['.upload-' + kind]) for kind in ('college_picture','shared_picture','shirt_signature','response_html')}
+    try: uploads = await asyncio.to_thread(read_uploads)
+    except Exception: raise HTTPException(422, 'One or more uploads are missing. Please retry.')
+    def upload(kind):
+        return UploadFile(file=io.BytesIO(uploads[kind]), filename=kind, headers=Headers({'content-type':'application/octet-stream'}))
+    result = await create_response(request, json.dumps(data.answers), upload('college_picture'), upload('shared_picture'), upload('shirt_signature'), upload('response_html'), data.idempotency_key)
+    return result

@@ -41,12 +41,12 @@ class SubmissionTests(unittest.TestCase):
             'college_picture':('college.png', img, 'image/png'), 'shared_picture':('shared.png', img, 'image/png'),
             'shirt_signature':('signature.png', img, 'image/png'), 'response_html':('response.html', b'<html><body>hello<script>alert(1)</script></body></html>', 'text/html')})
 
-    def test_success_and_retry_do_not_send_twice(self):
+    def test_success_and_retry_resend_both(self):
         key = str(uuid4())
         with patch.object(main, 'send_one') as send:
             self.assertEqual(self.submit(key).status_code, 201)
             self.assertEqual(self.submit(key).status_code, 201)
-            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_count, 4)
             self.assertEqual(send.call_args_list[0].args[1], 'Example answer | New slam book response')
             self.assertEqual(send.call_args_list[1].args[1], "Your response to chandigarhdalaunda's slam book")
             self.assertEqual(send.call_args_list[0].args[3], [])
@@ -56,15 +56,16 @@ class SubmissionTests(unittest.TestCase):
             self.assertEqual((row['owner_sent'], row['guest_sent']), (1, 1))
             self.assertNotIn(b'<script', row['response_html'])
 
-    def test_failed_guest_email_retries_without_resending_owner(self):
+    def test_failed_guest_email_retries_resend_both(self):
         key = str(uuid4())
         with patch.object(main, 'send_one', side_effect=[None, OSError('mail failed')]) as send:
             self.assertEqual(self.submit(key).status_code, 503)
             self.assertEqual(send.call_count, 2)
         with patch.object(main, 'send_one') as send:
             self.assertEqual(self.submit(key).status_code, 201)
-            self.assertEqual(send.call_count, 1)
-            self.assertEqual(send.call_args.args[0], 'friend@example.com')
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args_list[0].args[0], 'owner@example.com')
+            self.assertEqual(send.call_args_list[1].args[0], 'friend@example.com')
 
     def test_html_email_embeds_images_without_attachments(self):
         import base64
@@ -96,8 +97,8 @@ class SubmissionTests(unittest.TestCase):
             self.assertEqual(row['shared_picture'], image_bytes())
             self.assertEqual((row['owner_photo_omitted'],row['guest_photo_omitted']), (1,0))
         with patch.object(main, 'send_one') as retry:
-            self.assertEqual(self.submit(key).json()['delivery']['owner_photos_included'], False)
-            retry.assert_not_called()
+            self.assertEqual(self.submit(key).json()['delivery']['owner_photos_included'], True)
+            self.assertEqual(retry.call_count, 2)
 
     def test_email_is_styled_compact_and_escapes_answers(self):
         values = {**self.values, 'full_name':'<script>bad</script>'}
@@ -167,6 +168,45 @@ class SubmissionTests(unittest.TestCase):
         with Image.open(io.BytesIO(main.email_photo(original))) as image:
             self.assertEqual(image.format, 'JPEG')
             self.assertEqual(image.size, (32, 24))
+
+    def test_azure_blob_storage_preserves_data_and_retry_state(self):
+        from azure.core.exceptions import ResourceExistsError
+        from blob_store import AzureBlobStore
+        class FakeLease:
+            def renew(self): pass
+            def release(self): pass
+        class Download:
+            def __init__(self, data): self.data=data
+            def readall(self): return self.data
+        class Blob:
+            def __init__(self): self.data=None
+            def upload_blob(self, data, overwrite=False, **kwargs):
+                if self.data is not None and not overwrite: raise ResourceExistsError(message='exists')
+                self.data=data
+            def download_blob(self, **kwargs): return Download(self.data)
+            def acquire_lease(self, **kwargs): return FakeLease()
+        class Container:
+            def __init__(self): self.blobs={}
+            def get_blob_client(self, name): return self.blobs.setdefault(name, Blob())
+        store=AzureBlobStore.__new__(AzureBlobStore)
+        store.container=Container()
+        key=str(uuid4())
+        with patch.object(main,'STORAGE_BACKEND','azure_blob'), patch.object(main,'BLOB_STORE',store), patch.object(main,'send_one') as send:
+            first=self.submit(key)
+            retry=self.submit(key)
+        self.assertEqual(first.status_code, 201, first.text)
+        self.assertEqual(retry.status_code, 201, retry.text)
+        self.assertEqual(send.call_count, 4)
+        record=store.decode(store._blob(key).data)
+        self.assertEqual(record['college_picture'], image_bytes())
+        self.assertEqual((record['owner_sent'],record['guest_sent']), (1,1))
+
+    def test_public_azure_container_is_rejected(self):
+        from types import SimpleNamespace
+        from blob_store import AzureBlobStore
+        store=AzureBlobStore.__new__(AzureBlobStore)
+        store.container=SimpleNamespace(get_container_properties=lambda:SimpleNamespace(public_access='blob'))
+        with self.assertRaises(RuntimeError): store.verify()
 
     def test_reject_invalid_email(self):
         values = {**self.values, 'email':'invalid'}
