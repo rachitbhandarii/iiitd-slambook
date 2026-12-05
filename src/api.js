@@ -15,10 +15,9 @@ export async function submitResponse({answers, photo, memory, signature, html, s
   const payload = new FormData();
   payload.append('answers', JSON.stringify(answers));
   payload.append('idempotency_key', submissionId);
-  payload.append('college_picture', photo, photo.name);
-  payload.append('shared_picture', memory, memory.name);
-  const signatureBlob = await (await fetch(signature)).blob();
-  payload.append('shirt_signature', signatureBlob, 'shirt-signature.png');
+  if (photo) payload.append('college_picture', photo, photo.name);
+  if (memory) payload.append('shared_picture', memory, memory.name);
+  if (signature) payload.append('shirt_signature', await (await fetch(signature)).blob(), 'shirt-signature.png');
   payload.append('response_html', new Blob([html], {type:'text/html;charset=utf-8'}), 'response.html');
   const response = await fetch(endpoint, {method:'POST', body:payload});
   if (!response.ok) {
@@ -34,7 +33,7 @@ export async function submitResponse({answers, photo, memory, signature, html, s
 // the server confirms both storage and email delivery.
 async function submitChunked({answers, photo, memory, signature, html, submissionId}) {
   const base = endpoint.replace(/\/api\/responses\/?$/, '');
-  const signatureBlob = await (await fetch(signature)).blob();
+  const signatureBlob = signature ? await (await fetch(signature)).blob() : null;
   const uploads = {college_picture:photo, shared_picture:memory, shirt_signature:signatureBlob, response_html:new Blob([html], {type:'text/html;charset=utf-8'})};
   const jsonRequest = async (url, body) => {
     const response = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
@@ -42,6 +41,7 @@ async function submitChunked({answers, photo, memory, signature, html, submissio
     return response.json();
   };
   for (const [kind, file] of Object.entries(uploads)) {
+    if (!file) continue;
     const {ticket} = await jsonRequest(`${base}/api/uploads/start`, {idempotency_key:submissionId,full_name:answers.full_name,kind,size:file.size});
     let offset=0;
     while (offset < file.size) {

@@ -68,43 +68,44 @@ class Answers(BaseModel):
     model_config = ConfigDict(extra='forbid', str_strip_whitespace=True, str_max_length=10000)
     email: EmailStr
     full_name: str = Field(min_length=1)
-    nickname: str = Field(min_length=1)
-    birthday: str = Field(min_length=1)
-    instagram: str = Field(min_length=1)
-    song: str = Field(min_length=1)
-    movie: str = Field(min_length=1)
-    snack: str = Field(min_length=1)
-    three_words_1: str = Field(min_length=1)
-    three_words_2: str = Field(min_length=1)
-    three_words_3: str = Field(min_length=1)
-    hobbies_1: str = Field(min_length=1)
-    hobbies_2: str = Field(min_length=1)
-    hobbies_3: str = Field(min_length=1)
-    happy_things_1: str = Field(min_length=1)
-    happy_things_2: str = Field(min_length=1)
-    happy_things_3: str = Field(min_length=1)
-    unknown_fact: str = Field(min_length=1)
-    relive_day: str = Field(min_length=1)
-    campus_place: str = Field(min_length=1)
-    college_song: str = Field(min_length=1)
-    college_movie: str = Field(min_length=1)
-    first_year_self: str = Field(min_length=1)
-    five_years: str = Field(min_length=1)
-    successful: str = Field(min_length=1)
-    disappear: str = Field(min_length=1)
-    married: str = Field(min_length=1)
-    partying: str = Field(min_length=1)
-    politician: str = Field(min_length=1)
-    therapist: str = Field(min_length=1)
-    reunion: str = Field(min_length=1)
-    role: str = Field(min_length=1)
-    memory: str = Field(min_length=1)
+    nickname: str = ''
+    birthday: str = ''
+    instagram: str = ''
+    song: str = ''
+    movie: str = ''
+    snack: str = ''
+    three_words_1: str = ''
+    three_words_2: str = ''
+    three_words_3: str = ''
+    hobbies_1: str = ''
+    hobbies_2: str = ''
+    hobbies_3: str = ''
+    happy_things_1: str = ''
+    happy_things_2: str = ''
+    happy_things_3: str = ''
+    unknown_fact: str = ''
+    relive_day: str = ''
+    campus_place: str = ''
+    college_song: str = ''
+    college_movie: str = ''
+    first_year_self: str = ''
+    five_years: str = ''
+    successful: str = ''
+    disappear: str = ''
+    married: str = ''
+    partying: str = ''
+    politician: str = ''
+    therapist: str = ''
+    reunion: str = ''
+    role: str = ''
+    memory: str = ''
 
     @field_validator('birthday')
     @classmethod
     def valid_birthday(cls, value):
         from datetime import date
-        date.fromisoformat(value)
+        if value:
+            date.fromisoformat(value)
         return value
 
 @contextmanager
@@ -322,10 +323,10 @@ def process_delivery(response_id):
         with locked_response(response_id) as (row, mark):
             values = json.loads(row['answers_json'])
             _, _, owner = get_smtp_config()
-            fallback_html = render_response_email(values, None, None, None, None, row['shirt_signature'], include_photos=False)
+            fallback_html = render_response_email(values, row['college_picture'] or None, row['college_type'], row['shared_picture'] or None, row['shared_type'], row['shirt_signature'], include_photos=False)
             try:
-                college_email = email_photo(row['college_picture'])
-                shared_email = email_photo(row['shared_picture'])
+                college_email = email_photo(row['college_picture']) if row['college_picture'] else None
+                shared_email = email_photo(row['shared_picture']) if row['shared_picture'] else None
             except Exception as exc:
                 logger.warning('Email photo preparation failed: %s; trying without photos', type(exc).__name__)
                 full_html = None
@@ -388,7 +389,7 @@ async def health_check():
     return {'status': 'ok'}
 
 @app.post('/api/responses', status_code=201)
-async def create_response(request: Request, answers: str = Form(...), college_picture: UploadFile = File(...), shared_picture: UploadFile = File(...), shirt_signature: UploadFile = File(...), response_html: UploadFile = File(...), idempotency_key: str = Form(...)):
+async def create_response(request: Request, answers: str = Form(...), response_html: UploadFile = File(...), idempotency_key: str = Form(...), college_picture: UploadFile | None = File(None), shared_picture: UploadFile | None = File(None), shirt_signature: UploadFile | None = File(None)):
     # Basic per-process limit; use a trusted reverse proxy/WAF for production abuse protection.
     now = monotonic()
     client = request.client.host if request.client else 'unknown'
@@ -412,13 +413,13 @@ async def create_response(request: Request, answers: str = Form(...), college_pi
         raise HTTPException(422, message)
     if len(answers.encode('utf-8')) > 350_000:
         raise HTTPException(413, 'Answers are too large.')
-    college = await read_limited(college_picture, IMAGE_LIMIT, 'College picture')
-    shared = await read_limited(shared_picture, IMAGE_LIMIT, 'Shared picture')
-    signature = await read_limited(shirt_signature, 1024 * 1024, 'Signature')
+    college = await read_limited(college_picture, IMAGE_LIMIT, 'College picture') if college_picture else b''
+    shared = await read_limited(shared_picture, IMAGE_LIMIT, 'Shared picture') if shared_picture else b''
+    signature = await read_limited(shirt_signature, 1024 * 1024, 'Signature') if shirt_signature else b''
     html = safe_html(await read_limited(response_html, HTML_LIMIT, 'HTML'))
-    college_type = validate_image(college, 'College picture')
-    shared_type = validate_image(shared, 'Shared picture')
-    validate_image(signature, 'Signature', True)
+    college_type = validate_image(college, 'College picture') if college else ''
+    shared_type = validate_image(shared, 'Shared picture') if shared else ''
+    if signature: validate_image(signature, 'Signature', True)
     try:
         get_smtp_config()
     except RuntimeError:
@@ -503,10 +504,11 @@ async def finish_upload(data: UploadFinish, request: Request):
         folder = BLOB_STORE._folder(data.idempotency_key)
         if not folder: raise ValueError('Folder missing')
         files = BLOB_STORE._files(folder)
-        return {kind:BLOB_STORE._read(files['.upload-' + kind]) for kind in ('college_picture','shared_picture','shirt_signature','response_html')}
+        return {kind:BLOB_STORE._read(files['.upload-' + kind]) for kind in ('college_picture','shared_picture','shirt_signature','response_html') if '.upload-' + kind in files}
     try: uploads = await asyncio.to_thread(read_uploads)
     except Exception: raise HTTPException(422, 'One or more uploads are missing. Please retry.')
     def upload(kind):
-        return UploadFile(file=io.BytesIO(uploads[kind]), filename=kind, headers=Headers({'content-type':'application/octet-stream'}))
-    result = await create_response(request, json.dumps(data.answers), upload('college_picture'), upload('shared_picture'), upload('shirt_signature'), upload('response_html'), data.idempotency_key)
+        return UploadFile(file=io.BytesIO(uploads[kind]), filename=kind, headers=Headers({'content-type':'application/octet-stream'})) if kind in uploads else None
+    if 'response_html' not in uploads: raise HTTPException(422, 'The response HTML is missing.')
+    result = await create_response(request=request, answers=json.dumps(data.answers), response_html=upload('response_html'), idempotency_key=data.idempotency_key, college_picture=upload('college_picture'), shared_picture=upload('shared_picture'), shirt_signature=upload('shirt_signature'))
     return result

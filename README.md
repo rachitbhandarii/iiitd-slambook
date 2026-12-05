@@ -30,7 +30,7 @@ Run `npm run build` to verify the frontend. For backend tests, install `backend/
 
 ## Submission and storage
 
-The frontend sends `POST /api/responses` as multipart form data: `answers` (JSON), `idempotency_key` (UUID), the two original photos, a PNG shirt signature, and a standalone read-only HTML response. Required answers, email syntax, dates, and image formats are validated by the backend. Drafts are cached in the respondent’s browser and cleared after successful submission.
+The frontend sends `POST /api/responses` as multipart form data: `answers` (JSON), `idempotency_key` (UUID), the two original photos, a PNG shirt signature, and a standalone read-only HTML response. Only full name and email are required. If provided, dates and image formats are validated by the backend. Drafts are cached in the respondent’s browser and cleared after successful submission.
 
 A `201` response means the entry was stored and Gmail accepted both messages; it does not guarantee inbox delivery. Repeating an unchanged submission with the same ID retains the same stored response and sends both emails again. Photos are reduced for email only; originals remain in storage. If photo preparation or an explicit email rejection prevents delivery, the backend attempts a photo-free email.
 

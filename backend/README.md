@@ -29,7 +29,7 @@ For local testing, copy the root `.env.example` to `.env.local` and set `VITE_SU
 
 ## Contract
 
-`POST /api/responses`, multipart fields: `answers` (JSON object), `idempotency_key` (UUID), `college_picture`, `shared_picture`, `shirt_signature` (PNG), `response_html` (UTF-8 HTML). Photos have no application size limit by default and must be JPEG (including multi-picture JPEGs), PNG, WebP, HEIC, HEIF, or AVIF. Set MAX_IMAGE_MB and MAX_HTML_MB to positive values to enforce limits; zero disables those application limits. The signature limit is 1 MB. Gmail and hosting services still enforce their own request and message size limits. The server independently validates required answers, email syntax, birthday, and image contents. The submitted HTML is untrusted and is retained for private export only; the email body is generated separately from validated answers and images. Do not serve the submitted HTML from a trusted domain. Email apps can remove CSS, clip long messages, and do not run page scripts, so the email may not exactly match the interactive website. Email syntax validation does not establish email ownership.
+`POST /api/responses`, multipart fields: `answers` (JSON object), `idempotency_key` (UUID), `response_html` (UTF-8 HTML), plus optional `college_picture`, `shared_picture`, and `shirt_signature` (PNG). Only full name and email are required answers. Photos have no application size limit by default and must be JPEG (including multi-picture JPEGs), PNG, WebP, HEIC, HEIF, or AVIF. Set MAX_IMAGE_MB and MAX_HTML_MB to positive values to enforce limits; zero disables those application limits. The signature limit is 1 MB. Gmail and hosting services still enforce their own request and message size limits. The server independently validates required answers, email syntax, birthday, and image contents. The submitted HTML is untrusted and is retained for private export only; the email body is generated separately from validated answers and images. Do not serve the submitted HTML from a trusted domain. Email apps can remove CSS, clip long messages, and do not run page scripts, so the email may not exactly match the interactive website. Email syntax validation does not establish email ownership.
 
 A successful request returns 201 after configured storage and SMTP acceptance of both emails. It does not guarantee inbox delivery. If delivery fails after storage, the endpoint returns 503; retrying the same ID and unchanged answers/images sends both emails again while retaining the same stored response. Retries can produce duplicate emails. Run one API worker: the in-process send lock and request limiter are not shared across workers.
 
@@ -44,7 +44,7 @@ The service exposes no public read endpoint. On the backend host, with access to
 .\.venv\Scripts\python manage.py export <response-id> .\exported-response
 ```
 
-The export directory must not already exist. It contains the answers JSON, two photos, signature and HTML. Treat it and database backups as private.
+The export directory must not already exist. It contains the answers JSON and HTML, plus any photos and signature that were provided. Treat it and database backups as private.
 
 ## Before exposing publicly
 

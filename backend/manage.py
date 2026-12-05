@@ -42,8 +42,8 @@ if args.command == 'export':
     args.directory.mkdir(parents=True, exist_ok=False)
     suffixes = {'image/jpeg':'.jpg', 'image/png':'.png', 'image/webp':'.webp', 'image/heic':'.heic', 'image/heif':'.heif', 'image/avif':'.avif'}
     (args.directory / 'answers.json').write_text(json.dumps({'id':record['id'], 'created_at':record['created_at'], 'answers':json.loads(record['answers_json'])}, ensure_ascii=False, indent=2), encoding='utf-8')
-    (args.directory / ('college-picture' + suffixes[record['college_type']])).write_bytes(record['college_picture'])
-    (args.directory / ('shared-picture' + suffixes[record['shared_type']])).write_bytes(record['shared_picture'])
-    (args.directory / 'shirt-signature.png').write_bytes(record['shirt_signature'])
+    if record['college_picture']: (args.directory / ('college-picture' + suffixes[record['college_type']])).write_bytes(record['college_picture'])
+    if record['shared_picture']: (args.directory / ('shared-picture' + suffixes[record['shared_type']])).write_bytes(record['shared_picture'])
+    if record['shirt_signature']: (args.directory / 'shirt-signature.png').write_bytes(record['shirt_signature'])
     (args.directory / 'response.html').write_bytes(record['response_html'])
     print(f'Exported to {args.directory.resolve()}')

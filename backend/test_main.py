@@ -208,6 +208,35 @@ class SubmissionTests(unittest.TestCase):
         store.container=SimpleNamespace(get_container_properties=lambda:SimpleNamespace(public_access='blob'))
         with self.assertRaises(RuntimeError): store.verify()
 
+    def test_only_name_and_email_can_be_submitted(self):
+        key = str(uuid4())
+        data = {'answers': json.dumps({'full_name': 'Rachit', 'email': 'friend@example.com'}), 'idempotency_key': key}
+        with patch.object(main, 'send_one') as send:
+            result = self.client.post('/api/responses', data=data, files={'response_html': ('response.html', b'<html>hello</html>', 'text/html')})
+        self.assertEqual(result.status_code, 201, result.text)
+        self.assertEqual(send.call_count, 2)
+        self.assertIn(b'Not provided.', send.call_args_list[0].args[2])
+        with main.connect() as db:
+            row = db.execute('SELECT * FROM responses WHERE id=?', (key,)).fetchone()
+            self.assertEqual(row['college_picture'], b'')
+            self.assertEqual(row['shared_picture'], b'')
+            self.assertEqual(row['shirt_signature'], b'')
+            self.assertEqual(json.loads(row['answers_json'])['nickname'], '')
+
+    def test_one_optional_photo_is_included_in_email(self):
+        data = {'answers': json.dumps({'full_name': 'Rachit', 'email': 'friend@example.com'}), 'idempotency_key': str(uuid4())}
+        files = {'response_html': ('response.html', b'<html>hello</html>', 'text/html'), 'college_picture': ('photo.png', image_bytes(), 'image/png')}
+        with patch.object(main, 'send_one') as send:
+            result = self.client.post('/api/responses', data=data, files=files)
+        self.assertEqual(result.status_code, 201, result.text)
+        self.assertIn(b'alt="College-life photo"', send.call_args_list[0].args[2])
+        self.assertIn(b'Not provided.', send.call_args_list[0].args[2])
+
+    def test_name_and_email_remain_required(self):
+        for answers in ({'email':'friend@example.com'}, {'full_name':'Rachit'}, {'full_name':' ', 'email':'friend@example.com'}):
+            result=self.client.post('/api/responses', data={'answers':json.dumps(answers), 'idempotency_key':str(uuid4())}, files={'response_html':('response.html',b'hello','text/html')})
+            self.assertEqual(result.status_code, 422)
+
     def test_reject_invalid_email(self):
         values = {**self.values, 'email':'invalid'}
         with patch.object(main, 'send_one') as send:
